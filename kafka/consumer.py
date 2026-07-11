@@ -3,6 +3,7 @@ import sqlite3
 import logging
 import sys
 import os
+import time
 from collections import deque
 from datetime import datetime, timedelta
 
@@ -26,6 +27,10 @@ logging.basicConfig(level=logging.INFO,
 TOPIC = "air_quality_raw"
 BROKER = "kafka:9092"
 DB_NAME = "/app/data/db/environmental.db"
+DATA_LAKE_BUCKET = "air-quality-lake"
+DATA_LAKE_ENDPOINT = "http://minio:9000"
+DATA_LAKE_ACCESS_KEY = "minioadmin"
+DATA_LAKE_SECRET_KEY = "minioadmin"
 
 # Ensure the DB directory exists
 os.makedirs(os.path.dirname(DB_NAME), exist_ok=True)
@@ -64,12 +69,23 @@ CREATE TABLE IF NOT EXISTS anomaly_alerts (
 """)
 conn.commit()
 
-consumer = KafkaConsumer(
-    TOPIC,
-    bootstrap_servers=BROKER,
-    auto_offset_reset="latest",
-    value_deserializer=lambda m: json.loads(m.decode("utf-8")),
-)
+def connect_consumer():
+    while True:
+        try:
+            kafka_consumer = KafkaConsumer(
+                TOPIC,
+                bootstrap_servers=BROKER,
+                auto_offset_reset="latest",
+                value_deserializer=lambda m: json.loads(m.decode("utf-8")),
+            )
+            logging.info("Connected to Kafka topic: %s", TOPIC)
+            return kafka_consumer
+        except Exception as exc:
+            logging.warning("Kafka not ready yet: %s. Retrying in 5 seconds...", exc)
+            time.sleep(5)
+
+
+consumer = connect_consumer()
 
 window = deque()
 
@@ -79,6 +95,46 @@ if ANOMALY_AVAILABLE:
     detector_pm25 = SlidingWindowAnomalyDetector(window_size=100)
     detector_pm10 = SlidingWindowAnomalyDetector(window_size=100)
     detector_temp = SlidingWindowAnomalyDetector(window_size=100)
+
+def build_data_lake_client():
+    try:
+        import boto3
+        from botocore.client import Config
+
+        return boto3.client(
+            "s3",
+            endpoint_url=DATA_LAKE_ENDPOINT,
+            aws_access_key_id=DATA_LAKE_ACCESS_KEY,
+            aws_secret_access_key=DATA_LAKE_SECRET_KEY,
+            config=Config(signature_version="s3v4"),
+            region_name="us-east-1",
+        )
+    except Exception as exc:
+        logging.warning("Data lake client unavailable: %s", exc)
+        return None
+
+def upload_stream_reading_to_data_lake(client, reading_payload):
+    if client is None:
+        return
+
+    timestamp = datetime.fromisoformat(reading_payload["timestamp"])
+    safe_timestamp = reading_payload["timestamp"].replace(":", "-")
+    object_key = (
+        f"raw/openaq/year={timestamp.year}/month={timestamp.month:02d}/"
+        f"day={timestamp.day:02d}/{safe_timestamp}.json"
+    )
+
+    try:
+        client.put_object(
+            Bucket=DATA_LAKE_BUCKET,
+            Key=object_key,
+            Body=json.dumps(reading_payload).encode("utf-8"),
+            ContentType="application/json",
+        )
+        logging.info("Uploaded stream reading to data lake: s3://%s/%s",
+                     DATA_LAKE_BUCKET, object_key)
+    except Exception as exc:
+        logging.warning("Could not upload stream reading to data lake: %s", exc)
 
 def cleanup():
     now = datetime.utcnow()
@@ -92,6 +148,7 @@ def average(field):
     return sum(values) / len(values)
 
 logging.info("Waiting for Kafka messages...")
+data_lake_client = build_data_lake_client()
 
 try:
     for message in consumer:
@@ -131,6 +188,20 @@ try:
             avg_temp
         ))
         conn.commit()
+        upload_stream_reading_to_data_lake(
+            data_lake_client,
+            {
+                "timestamp": timestamp_str,
+                "station": reading["station"],
+                "pm25": reading["pm25"],
+                "pm10": reading["pm10"],
+                "temperature": reading["temperature"],
+                "avg_pm25": avg_pm25,
+                "avg_pm10": avg_pm10,
+                "avg_temperature": avg_temp,
+                "source": "kafka-consumer",
+            },
+        )
 
         logging.info(
             f"Station {reading['station']} | "

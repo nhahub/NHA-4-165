@@ -16,15 +16,21 @@ API_KEY = "2e52ccc9702fe9755f4f023580cc68f48111180e64de266e6027d7fbb3c02464"
 
 print(f"Connecting to Kafka broker at {KAFKA_SERVER}...")
 
-try:
-    producer = KafkaProducer(
-        bootstrap_servers=KAFKA_SERVER,
-        value_serializer=lambda v: json.dumps(v).encode("utf-8")
-    )
-    print("Connected to Kafka successfully.")
-except KafkaError as e:
-    print(f"Kafka Error: {e}")
-    exit(1)
+def connect_producer():
+    while True:
+        try:
+            kafka_producer = KafkaProducer(
+                bootstrap_servers=KAFKA_SERVER,
+                value_serializer=lambda v: json.dumps(v).encode("utf-8")
+            )
+            print("Connected to Kafka successfully.")
+            return kafka_producer
+        except KafkaError as e:
+            print(f"Kafka not ready yet: {e}. Retrying in 5 seconds...")
+            time.sleep(5)
+
+
+producer = connect_producer()
 
 def fetch_openaq_data():
     headers = {"X-API-Key": API_KEY}

@@ -42,6 +42,33 @@ NOAA_URL = (
     f"{YEAR}/{STATION_ID}.csv"
 )
 
+DATA_LAKE_BUCKET = "air-quality-lake"
+DATA_LAKE_ENDPOINT = "http://minio:9000"
+DATA_LAKE_ACCESS_KEY = "minioadmin"
+DATA_LAKE_SECRET_KEY = "minioadmin"
+
+
+def upload_to_data_lake(local_path: Path, object_key: str) -> None:
+    """Upload one local artifact to the MinIO data lake."""
+
+    if not local_path.exists():
+        raise FileNotFoundError(f"Cannot upload missing file: {local_path}")
+
+    import boto3
+    from botocore.client import Config
+
+    client = boto3.client(
+        "s3",
+        endpoint_url=DATA_LAKE_ENDPOINT,
+        aws_access_key_id=DATA_LAKE_ACCESS_KEY,
+        aws_secret_access_key=DATA_LAKE_SECRET_KEY,
+        config=Config(signature_version="s3v4"),
+        region_name="us-east-1",
+    )
+
+    client.upload_file(str(local_path), DATA_LAKE_BUCKET, object_key)
+    print(f"Uploaded to data lake: s3://{DATA_LAKE_BUCKET}/{object_key}")
+
 
 # ---------------------------------
 # Task 1: Download
@@ -61,6 +88,10 @@ def download_noaa_data() -> None:
         raise ValueError("NOAA returned an empty file.")
 
     RAW_FILE.write_bytes(response.content)
+    upload_to_data_lake(
+        RAW_FILE,
+        f"raw/noaa/year={YEAR}/station={STATION_ID}/{RAW_FILE.name}",
+    )
 
     print(f"Raw file saved to: {RAW_FILE}")
     print(f"Downloaded size: {RAW_FILE.stat().st_size} bytes")
@@ -181,6 +212,13 @@ def process_noaa_data() -> None:
         PROCESSED_FILE,
         index=False,
     )
+    upload_to_data_lake(
+        PROCESSED_FILE,
+        (
+            f"processed/noaa/monthly_stats/year={YEAR}/"
+            f"station={STATION_ID}/{PROCESSED_FILE.name}"
+        ),
+    )
 
     print(f"Processed file saved to: {PROCESSED_FILE}")
     print(monthly_stats.to_string(index=False))
@@ -276,6 +314,10 @@ def load_to_sqlite() -> None:
 
         print(f"Loaded {len(rows)} rows into batch_stats.")
         print(f"Database saved to: {DATABASE_FILE}")
+        upload_to_data_lake(
+            DATABASE_FILE,
+            f"curated/sqlite/environmental_{datetime.utcnow().date()}.db",
+        )
 
         for database_row in result:
             print(database_row)

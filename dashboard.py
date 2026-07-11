@@ -15,7 +15,12 @@ import sqlite3
 
 import pandas as pd
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
+try:
+    # pyrefly: ignore [missing-import]
+    from streamlit_autorefresh import st_autorefresh
+    HAS_AUTOREFRESH = True
+except ImportError:
+    HAS_AUTOREFRESH = False
 
 STREAM_DB_CANDIDATES = [
     Path("air_quality.db"),
@@ -79,6 +84,19 @@ def safe_metric_value(row, column, suffix=""):
     return f"{row[column]}{suffix}"
 
 
+def prepare_time_series(df: pd.DataFrame, timestamp_col: str = "timestamp") -> pd.DataFrame:
+    chart_df = df.copy()
+    if timestamp_col in chart_df.columns:
+        chart_df[timestamp_col] = pd.to_datetime(chart_df[timestamp_col], errors="coerce")
+        chart_df = chart_df.dropna(subset=[timestamp_col]).sort_values(timestamp_col)
+        chart_df = chart_df.set_index(timestamp_col)
+    return chart_df
+
+
+def available_columns(df: pd.DataFrame, columns: list[str]) -> list[str]:
+    return [column for column in columns if column in df.columns]
+
+
 live_tab, history_tab, alerts_tab = st.tabs([
     "📡 Live Monitor",
     "📈 Historical Trends",
@@ -87,7 +105,11 @@ live_tab, history_tab, alerts_tab = st.tabs([
 
 # ----------------------------- Live Monitor -----------------------------
 with live_tab:
-    st_autorefresh(interval=30 * 1000, key="live_refresh")
+    if HAS_AUTOREFRESH:
+        st_autorefresh(interval=30 * 1000, key="live_refresh")
+    else:
+        st.button("🔄 Refresh Now")
+
     st.subheader("Live Air Quality Readings")
 
     if not db_exists(STREAM_DB):
@@ -100,7 +122,7 @@ with live_tab:
     else:
         stream_df = query(
             STREAM_DB,
-            "SELECT * FROM stream_readings ORDER BY timestamp DESC LIMIT 100",
+            "SELECT * FROM stream_readings ORDER BY timestamp DESC LIMIT 500",
         )
 
         if stream_df.empty:
@@ -117,16 +139,47 @@ with live_tab:
             station_value = latest[station_col] if station_col in stream_df.columns else "N/A"
             st.caption(f"Station: {station_value} | Last update: {latest.get('timestamp', 'N/A')}")
 
+            numeric_live_cols = available_columns(
+                stream_df,
+                ["pm25", "pm10", "temperature", "avg_pm25", "avg_pm10", "avg_temperature"],
+            )
+            for column in numeric_live_cols:
+                stream_df[column] = pd.to_numeric(stream_df[column], errors="coerce")
+
+            latest_100 = prepare_time_series(stream_df.head(100))
+
+            raw_cols = available_columns(stream_df, ["pm25", "pm10", "temperature"])
+            if raw_cols:
+                st.subheader("Raw Readings Over Time")
+                st.line_chart(latest_100[raw_cols])
+
             avg_cols = ["timestamp", "avg_pm25", "avg_pm10", "avg_temperature"]
             available_avg_cols = [col for col in avg_cols if col in stream_df.columns]
             if len(available_avg_cols) > 1:
                 st.subheader("5-minute Rolling Averages")
-                chart_df = stream_df[available_avg_cols].copy()
-                chart_df = chart_df.set_index("timestamp").sort_index()
+                chart_df = prepare_time_series(stream_df[available_avg_cols])
                 st.line_chart(chart_df)
 
+            compare_pairs = [
+                ("PM2.5 Raw vs Rolling Average", ["pm25", "avg_pm25"]),
+                ("PM10 Raw vs Rolling Average", ["pm10", "avg_pm10"]),
+                ("Temperature Raw vs Rolling Average", ["temperature", "avg_temperature"]),
+            ]
+
+            for title, columns in compare_pairs:
+                pair_cols = available_columns(stream_df, columns)
+                if len(pair_cols) == 2:
+                    st.subheader(title)
+                    st.line_chart(latest_100[pair_cols])
+
+            if {"pm25", "pm10"}.issubset(stream_df.columns):
+                st.subheader("PM2.5 vs PM10 Relationship")
+                scatter_df = stream_df[["pm25", "pm10"]].dropna()
+                if not scatter_df.empty:
+                    st.scatter_chart(scatter_df, x="pm25", y="pm10")
+
             st.subheader("Recent Stream Readings")
-            st.dataframe(stream_df.head(20), use_container_width=True)
+            st.dataframe(stream_df.head(50), use_container_width=True)
 
 # --------------------------- Historical Trends ---------------------------
 with history_tab:
@@ -151,6 +204,37 @@ with history_tab:
             station_name = batch_df["station_name"].iloc[0] if "station_name" in batch_df.columns else "N/A"
             st.caption(f"Station: {station_name} | Rows: {len(batch_df)}")
 
+            metric_cols = [
+                "avg_temperature_c",
+                "avg_dewpoint_c",
+                "avg_wind_speed_ms",
+                "total_precipitation_mm",
+            ]
+            for column in available_columns(batch_df, metric_cols):
+                batch_df[column] = pd.to_numeric(batch_df[column], errors="coerce")
+
+            summary_cols = st.columns(4)
+            if "avg_temperature_c" in batch_df.columns:
+                summary_cols[0].metric(
+                    "Avg Temperature",
+                    f"{batch_df['avg_temperature_c'].mean():.2f} °C",
+                )
+            if "avg_dewpoint_c" in batch_df.columns:
+                summary_cols[1].metric(
+                    "Avg Dewpoint",
+                    f"{batch_df['avg_dewpoint_c'].mean():.2f} °C",
+                )
+            if "avg_wind_speed_ms" in batch_df.columns:
+                summary_cols[2].metric(
+                    "Avg Wind",
+                    f"{batch_df['avg_wind_speed_ms'].mean():.2f} m/s",
+                )
+            if "total_precipitation_mm" in batch_df.columns:
+                summary_cols[3].metric(
+                    "Total Rain",
+                    f"{batch_df['total_precipitation_mm'].sum():.2f} mm",
+                )
+
             col1, col2 = st.columns(2)
             with col1:
                 if "avg_temperature_c" in batch_df.columns:
@@ -169,7 +253,28 @@ with history_tab:
             with col4:
                 if "total_precipitation_mm" in batch_df.columns:
                     st.subheader("🌧️ Monthly Total Precipitation (mm)")
-                    st.line_chart(batch_df.set_index("year_month")["total_precipitation_mm"])
+                    st.bar_chart(batch_df.set_index("year_month")["total_precipitation_mm"])
+
+            weather_cols = available_columns(
+                batch_df,
+                [
+                    "avg_temperature_c",
+                    "avg_dewpoint_c",
+                    "avg_wind_speed_ms",
+                    "total_precipitation_mm",
+                ],
+            )
+            if len(weather_cols) > 1:
+                st.subheader("All Historical Weather Metrics")
+                st.line_chart(batch_df.set_index("year_month")[weather_cols])
+
+            if {"avg_temperature_c", "avg_dewpoint_c"}.issubset(batch_df.columns):
+                st.subheader("Temperature vs Dewpoint")
+                st.scatter_chart(
+                    batch_df[["avg_temperature_c", "avg_dewpoint_c"]].dropna(),
+                    x="avg_temperature_c",
+                    y="avg_dewpoint_c",
+                )
 
             st.subheader("batch_stats Table")
             st.dataframe(batch_df, use_container_width=True)
@@ -199,6 +304,33 @@ with alerts_tab:
             c1.metric("Total Alerts", total_alerts)
             c2.metric("Warnings", warning_count)
             c3.metric("Critical", critical_count)
+
+            if "parameter" in alerts_df.columns:
+                st.subheader("Alerts by Parameter")
+                parameter_counts = alerts_df["parameter"].value_counts()
+                st.bar_chart(parameter_counts)
+
+            if "severity" in alerts_df.columns:
+                st.subheader("Alerts by Severity")
+                severity_counts = alerts_df["severity"].value_counts()
+                st.bar_chart(severity_counts)
+
+            if {"timestamp", "parameter"}.issubset(alerts_df.columns):
+                alerts_timeline = alerts_df.copy()
+                alerts_timeline["timestamp"] = pd.to_datetime(
+                    alerts_timeline["timestamp"],
+                    errors="coerce",
+                )
+                alerts_timeline = alerts_timeline.dropna(subset=["timestamp"])
+                if not alerts_timeline.empty:
+                    alerts_timeline["date"] = alerts_timeline["timestamp"].dt.date
+                    timeline_counts = (
+                        alerts_timeline.groupby(["date", "parameter"])
+                        .size()
+                        .unstack(fill_value=0)
+                    )
+                    st.subheader("Alerts Over Time")
+                    st.line_chart(timeline_counts)
 
             if "severity" in alerts_df.columns:
                 severity_filter = st.selectbox("Filter by severity", ["All", "warning", "critical"])
